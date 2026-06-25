@@ -1,0 +1,23 @@
+Log:
+  Level: info
+  Output: /var/log/v2mieru/v2mieru.log
+
+Runtime:
+  MitaPath: /usr/bin/mita
+  WorkingDir: /var/lib/v2mieru
+  LoggingLevel: INFO
+  MTU: 1400
+  Protocol: TCP
+  UserNameSource: uuid
+  PasswordSource: uuid
+  AllowPrivateIP: false
+  AllowLoopbackIP: false
+  UserHint: true
+  ManageMita: true
+
+Nodes:
+  - ApiHost: "https://your-panel.example.com"
+    NodeID: 1
+    ApiKey: "your-server-token"
+    Timeout: 15
+    RetryCount: 2

@@ -1,0 +1,14 @@
+[Unit]
+Description=v2mieru service
+After=network.target mita.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/v2mieru
+ExecStart=/opt/v2mieru/v2mieru -config /etc/v2mieru/config.yml
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
