@@ -1,16 +1,19 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,12 +33,16 @@ type Mita struct {
 	mu              sync.Mutex
 	users           map[string]panel.UserInfo
 	uuidByName      map[string]string
+	userIDByName    map[string]int
 	trafficBaseline map[string]trafficTotal
 	pending         map[string]trafficDelta
 	online          map[string]time.Time
+	onlineIP        map[string]string
 	aliveList       map[int]int
 	lastConfigHash  string
 	started         bool
+	logCancel       context.CancelFunc
+	logWG           sync.WaitGroup
 }
 
 type trafficTotal struct {
@@ -57,6 +64,19 @@ type mitaMetrics struct {
 	} `json:"users"`
 }
 
+type mitaTunnelEvent struct {
+	Type     string `json:"type"`
+	User     string `json:"user"`
+	IP       string `json:"ip"`
+	Host     string `json:"host"`
+	Target   string `json:"target"`
+	Upload   int64  `json:"upload"`
+	Download int64  `json:"download"`
+	Duration int64  `json:"duration_ms"`
+}
+
+const mitaEventPrefix = "V2MIERU_EVENT "
+
 func NewMita(node *panel.NodeInfo, users []panel.UserInfo, alive map[int]int, cfg conf.RuntimeConfig) *Mita {
 	workDir := filepath.Join(cfg.WorkingDir, fmt.Sprintf("node-%d", node.Id))
 	m := &Mita{
@@ -67,9 +87,11 @@ func NewMita(node *panel.NodeInfo, users []panel.UserInfo, alive map[int]int, cf
 		statePath:       filepath.Join(workDir, "applied-users.json"),
 		users:           make(map[string]panel.UserInfo, len(users)),
 		uuidByName:      make(map[string]string, len(users)),
+		userIDByName:    make(map[string]int, len(users)),
 		trafficBaseline: map[string]trafficTotal{},
 		pending:         map[string]trafficDelta{},
 		online:          map[string]time.Time{},
+		onlineIP:        map[string]string{},
 		aliveList:       cloneAliveList(alive),
 	}
 	m.replaceUsersLocked(users)
@@ -95,6 +117,7 @@ func (m *Mita) Start(ctx context.Context) error {
 			return fmt.Errorf("start mita failed: %w", err)
 		}
 		m.started = true
+		m.startLogWatcherLocked()
 	}
 	log.WithFields(log.Fields{
 		"node_id": m.node.Id,
@@ -105,7 +128,15 @@ func (m *Mita) Start(ctx context.Context) error {
 
 func (m *Mita) Close() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	cancel := m.logCancel
+	m.logCancel = nil
+	defer func() {
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+			m.logWG.Wait()
+		}
+	}()
 	if m.runtime.ManageMita && m.started {
 		err := m.runMita(context.Background(), "stop")
 		m.started = false
@@ -236,15 +267,20 @@ func (m *Mita) GetOnlineDevice() []panel.OnlineUser {
 	for uuid, seenAt := range m.online {
 		if seenAt.Before(cutoff) {
 			delete(m.online, uuid)
+			delete(m.onlineIP, uuid)
 			continue
 		}
 		user, ok := m.users[uuid]
 		if !ok || user.Id == 0 {
 			continue
 		}
+		ip := m.onlineIP[uuid]
+		if ip == "" {
+			ip = fmt.Sprintf("unknown_%d", m.node.Id)
+		}
 		out = append(out, panel.OnlineUser{
 			UID: user.Id,
-			IP:  fmt.Sprintf("unknown_%d", m.node.Id),
+			IP:  ip,
 		})
 	}
 	return out
@@ -266,6 +302,9 @@ func (m *Mita) upsertUserLocked(user panel.UserInfo) {
 	name := credentialValue(user, m.runtime.UserNameSource)
 	if name != "" {
 		m.uuidByName[name] = user.Uuid
+		if user.Id > 0 {
+			m.userIDByName[name] = user.Id
+		}
 	}
 }
 
@@ -276,6 +315,7 @@ func (m *Mita) deleteUserLocked(user panel.UserInfo) {
 		delete(m.uuidByName, name)
 	}
 	delete(m.online, user.Uuid)
+	delete(m.onlineIP, user.Uuid)
 }
 
 func (m *Mita) uuidByUIDLocked(uid int) string {
@@ -398,6 +438,152 @@ func (m *Mita) saveAppliedUserNamesLocked(names []string) error {
 		return err
 	}
 	return os.Rename(tmpPath, m.statePath)
+}
+
+func (m *Mita) startLogWatcherLocked() {
+	if m.logCancel != nil || strings.TrimSpace(m.runtime.MitaService) == "" {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.logCancel = cancel
+	m.logWG.Add(1)
+	go func() {
+		defer m.logWG.Done()
+		m.watchMitaJournal(ctx)
+	}()
+}
+
+func (m *Mita) watchMitaJournal(ctx context.Context) {
+	args := []string{"-u", m.runtime.MitaService, "-f", "-n", "0", "-o", "cat"}
+	cmd := exec.CommandContext(ctx, "journalctl", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		log.WithError(err).Warn("open mita journal stdout failed")
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		log.WithError(err).Warn("open mita journal stderr failed")
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		log.WithError(err).Warn("start mita journal watcher failed")
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		m.consumeMitaJournal(stdout, false)
+	}()
+	go func() {
+		defer wg.Done()
+		m.consumeMitaJournal(stderr, true)
+	}()
+	wg.Wait()
+	if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+		log.WithError(err).Warn("mita journal watcher stopped")
+	}
+}
+
+func (m *Mita) consumeMitaJournal(reader io.Reader, stderr bool) {
+	scanner := bufio.NewScanner(reader)
+	buf := make([]byte, 0, 128*1024)
+	scanner.Buffer(buf, 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if raw, ok := extractMitaEventPayload(line); ok {
+			m.handleEventLine(raw)
+			continue
+		}
+		if stderr && strings.TrimSpace(line) != "" {
+			log.WithFields(log.Fields{
+				"node_id": m.node.Id,
+				"stream":  "stderr",
+			}).Debug("[mita] " + line)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"err":     err,
+		}).Warn("read mita journal failed")
+	}
+}
+
+func extractMitaEventPayload(line string) (string, bool) {
+	idx := strings.Index(line, mitaEventPrefix)
+	if idx < 0 {
+		return "", false
+	}
+	return strings.TrimSpace(line[idx+len(mitaEventPrefix):]), true
+}
+
+func (m *Mita) handleEventLine(raw string) {
+	var event mitaTunnelEvent
+	if err := json.Unmarshal([]byte(raw), &event); err != nil {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"err":     err,
+			"raw":     raw,
+		}).Warn("parse mita tunnel event failed")
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	uuid := m.uuidByName[event.User]
+	if uuid == "" {
+		uuid = event.User
+	}
+	switch event.Type {
+	case "open":
+		if uuid != "" {
+			m.online[uuid] = time.Now()
+			if event.IP != "" {
+				m.onlineIP[uuid] = event.IP
+			}
+		}
+		log.Info(m.formatAccessLogLocked(event))
+	case "close":
+		if uuid != "" {
+			delete(m.online, uuid)
+			delete(m.onlineIP, uuid)
+		}
+	}
+}
+
+func (m *Mita) formatAccessLogLocked(event mitaTunnelEvent) string {
+	source := event.IP
+	if source == "" {
+		source = "-"
+	}
+	host := event.Host
+	if host == "" {
+		host = event.Target
+	}
+	if host == "" {
+		host = "-"
+	}
+	target := event.Target
+	if target == "" {
+		target = host
+	}
+	userID := m.userIDByName[event.User]
+	if userID == 0 {
+		if uuid := m.uuidByName[event.User]; uuid != "" {
+			userID = m.users[uuid].Id
+		}
+	}
+	return fmt.Sprintf(
+		"| node:%d | from %s |accepted| tcp:%s | target:%s | user_id:%s",
+		m.node.Id,
+		source,
+		host,
+		target,
+		strconv.Itoa(userID),
+	)
 }
 
 func (m *Mita) ensureDaemonLocked(ctx context.Context) error {

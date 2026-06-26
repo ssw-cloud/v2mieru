@@ -1,0 +1,126 @@
+package socks5
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"strconv"
+	"time"
+
+	"github.com/enfein/mieru/v3/apis/model"
+	"github.com/enfein/mieru/v3/pkg/log"
+)
+
+type v2mieruEventContextKey struct{}
+
+type v2mieruTunnelEvent struct {
+	Type      string    `json:"type"`
+	User      string    `json:"user,omitempty"`
+	IP        string    `json:"ip,omitempty"`
+	Host      string    `json:"host,omitempty"`
+	Target    string    `json:"target,omitempty"`
+	Upload    int64     `json:"upload,omitempty"`
+	Download  int64     `json:"download,omitempty"`
+	Duration  int64     `json:"duration_ms,omitempty"`
+	StartedAt time.Time `json:"-"`
+}
+
+func newV2mieruTunnelEvent(user string, proxyConn net.Conn, dst model.AddrSpec) *v2mieruTunnelEvent {
+	return &v2mieruTunnelEvent{
+		User: user,
+		IP:   v2mieruSourceIP(proxyConn),
+		Host: v2mieruAddrPreferOriginal(dst),
+	}
+}
+
+func withV2mieruTunnelEvent(ctx context.Context, event *v2mieruTunnelEvent) context.Context {
+	if event == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, v2mieruEventContextKey{}, event)
+}
+
+func v2mieruTunnelEventFromContext(ctx context.Context) *v2mieruTunnelEvent {
+	event, _ := ctx.Value(v2mieruEventContextKey{}).(*v2mieruTunnelEvent)
+	return event
+}
+
+func v2mieruSourceIP(conn net.Conn) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err == nil {
+		return host
+	}
+	return conn.RemoteAddr().String()
+}
+
+func v2mieruAddrPreferOriginal(addr model.AddrSpec) string {
+	if addr.FQDN != "" {
+		return net.JoinHostPort(addr.FQDN, strconv.Itoa(addr.Port))
+	}
+	if len(addr.IP) > 0 {
+		return net.JoinHostPort(addr.IP.String(), strconv.Itoa(addr.Port))
+	}
+	if addr.Port > 0 {
+		return net.JoinHostPort("", strconv.Itoa(addr.Port))
+	}
+	return ""
+}
+
+func v2mieruBidiCopy(proxyConn, target io.ReadWriteCloser) (upload int64, download int64, err error) {
+	errCh := make(chan error, 2)
+	go func() {
+		n, copyErr := io.Copy(target, proxyConn)
+		upload = n
+		target.Close()
+		errCh <- copyErr
+	}()
+	go func() {
+		n, copyErr := io.Copy(proxyConn, target)
+		download = n
+		proxyConn.Close()
+		errCh <- copyErr
+	}()
+
+	err = <-errCh
+	<-errCh
+	return upload, download, err
+}
+
+func emitV2mieruOpen(ctx context.Context, target string) *v2mieruTunnelEvent {
+	event := v2mieruTunnelEventFromContext(ctx)
+	if event == nil {
+		return nil
+	}
+	openEvent := *event
+	openEvent.Type = "open"
+	openEvent.Target = target
+	openEvent.StartedAt = time.Now()
+	emitV2mieruEvent(openEvent)
+	return &openEvent
+}
+
+func emitV2mieruClose(openEvent *v2mieruTunnelEvent, upload, download int64) {
+	if openEvent == nil {
+		return
+	}
+	closeEvent := *openEvent
+	closeEvent.Type = "close"
+	closeEvent.Upload = upload
+	closeEvent.Download = download
+	if !openEvent.StartedAt.IsZero() {
+		closeEvent.Duration = time.Since(openEvent.StartedAt).Milliseconds()
+	}
+	emitV2mieruEvent(closeEvent)
+}
+
+func emitV2mieruEvent(event v2mieruTunnelEvent) {
+	body, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	log.Infof("V2MIERU_EVENT %s", string(body))
+}

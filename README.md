@@ -8,6 +8,7 @@
 - Pulls users from the v2board UniProxy API.
 - Writes and applies `mita` server configuration.
 - Starts, stops, reloads, or restarts `mita` when needed.
+- Logs patched `mita` tunnel open events with source IP, user ID, requested host, and resolved target.
 - Reports user traffic by diffing cumulative `mita get metrics` counters.
 - Reports online users based on recent traffic activity.
 - Falls back to a local panel snapshot when the panel is temporarily unavailable.
@@ -66,7 +67,7 @@ Multiple node IDs are supported:
 bash <(curl -fsSL https://raw.githubusercontent.com/ssw-cloud/v2mieru/main/script/install.sh) --api-host https://panel.example.com --node-id 1,2,3 --api-key your-token
 ```
 
-The installer follows the same release-first pattern as v2naive: it downloads `v2mieru_linux_<arch>.tar.gz` from GitHub Releases, and falls back to building from source when no release asset exists. It also installs the official `mita` binary from the latest mieru release, writes a `mita.service` systemd unit, and starts the mita daemon unless `--skip-mita-install` is provided.
+The installer follows the same release-first pattern as v2naive: it downloads `v2mieru_linux_<arch>.tar.gz` from GitHub Releases, and falls back to building from source when no release asset exists. It also installs the patched `v2mieru_mita_linux_<arch>.tar.gz` runtime from the same release, writes a `mita.service` systemd unit, and starts the mita daemon unless `--skip-mita-install` is provided. Use `--official-mita` to install the upstream mieru `mita` binary instead, but upstream `mita` does not emit per-destination access events.
 
 ## Build
 
@@ -90,5 +91,11 @@ go build -o v2mieru .
 - `mita stop`
 - `mita delete user <user...>`
 - `mita get metrics`
+
+With the patched `mita` runtime, v2mieru also tails `journalctl -u <Runtime.MitaService>` and converts `V2MIERU_EVENT` lines into access logs such as:
+
+```text
+| node:4 | from 1.2.3.4 |accepted| tcp:github.com:443 | target:140.82.114.4:443 | user_id:7
+```
 
 Set `Runtime.ManageMita: false` if another supervisor owns `mita`; v2mieru will still apply config and read metrics.

@@ -28,6 +28,7 @@ MITA_VERSION="${MITA_VERSION:-latest}"
 MITA_BIN_PATH="${MITA_BIN_PATH:-}"
 MITA_SERVICE_NAME="${MITA_SERVICE_NAME:-mita}"
 MITA_SERVICE_PATH="/etc/systemd/system/${MITA_SERVICE_NAME}.service"
+USE_OFFICIAL_MITA=0
 SKIP_MITA_INSTALL=0
 
 API_HOST=""
@@ -59,6 +60,7 @@ Optional flags:
   --mita-version TAG
   --mita-path PATH
   --mita-service-name NAME
+  --official-mita
   --skip-mita-install
 
 Private repository:
@@ -238,6 +240,10 @@ parse_args() {
         MITA_SERVICE_PATH="/etc/systemd/system/${MITA_SERVICE_NAME}.service"
         shift 2
         ;;
+      --official-mita)
+        USE_OFFICIAL_MITA=1
+        shift 1
+        ;;
       --skip-mita-install)
         SKIP_MITA_INSTALL=1
         shift 1
@@ -412,7 +418,29 @@ latest_mita_tag() {
     | head -n1
 }
 
-install_mita() {
+install_patched_mita_release() {
+  local arch
+  arch="$(normalize_arch)"
+  local asset_name="v2mieru_mita_linux_${arch}.tar.gz"
+  local url
+  url="$(release_url "$asset_name")"
+  local workdir
+  workdir="$(mktemp -d /tmp/v2mieru-patched-mita.XXXXXX)"
+  local archive="${workdir}/${asset_name}"
+
+  log "downloading patched mita package ${asset_name}"
+  if ! github_curl "$url" "$archive" 2>/dev/null; then
+    rm -rf "$workdir"
+    return 1
+  fi
+
+  tar -xzf "$archive" -C "$workdir"
+  [[ -f "${workdir}/mita" ]] || fail "patched mita archive missing mita binary"
+  install -m 0755 "${workdir}/mita" "$MITA_BIN_PATH"
+  rm -rf "$workdir"
+}
+
+install_official_mita() {
   if [[ "$SKIP_MITA_INSTALL" -eq 1 ]]; then
     if [[ -z "$MITA_BIN_PATH" ]] && command -v mita >/dev/null 2>&1; then
       MITA_BIN_PATH="$(command -v mita)"
@@ -452,6 +480,31 @@ install_mita() {
   [[ -f "${workdir}/mita" ]] || fail "mita archive missing mita binary"
   install -m 0755 "${workdir}/mita" "$MITA_BIN_PATH"
   rm -rf "$workdir"
+}
+
+install_mita() {
+  if [[ "$SKIP_MITA_INSTALL" -eq 1 ]]; then
+    if [[ -z "$MITA_BIN_PATH" ]] && command -v mita >/dev/null 2>&1; then
+      MITA_BIN_PATH="$(command -v mita)"
+    fi
+    [[ -n "$MITA_BIN_PATH" ]] || MITA_BIN_PATH="/usr/local/bin/mita"
+    log "skipped mita installation; using ${MITA_BIN_PATH}"
+    return
+  fi
+
+  if [[ -z "$MITA_BIN_PATH" ]]; then
+    MITA_BIN_PATH="/usr/local/bin/mita"
+  fi
+
+  if [[ "$USE_OFFICIAL_MITA" -eq 0 ]] && [[ "$BUILD_FROM_SOURCE" -eq 0 ]] && install_patched_mita_release; then
+    log "installed patched mita from GitHub release"
+    return
+  fi
+
+  if [[ "$USE_OFFICIAL_MITA" -eq 0 ]] && [[ "$BUILD_FROM_SOURCE" -eq 0 ]]; then
+    log "patched mita release not available, falling back to official mita"
+  fi
+  install_official_mita
 }
 
 write_mita_service() {
