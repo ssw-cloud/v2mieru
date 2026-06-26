@@ -4,6 +4,7 @@ Log:
 
 Runtime:
   MitaPath: /usr/bin/mita
+  MitaService: mita
   WorkingDir: /var/lib/v2mieru
   LoggingLevel: INFO
   MTU: 1400

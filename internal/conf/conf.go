@@ -26,6 +26,7 @@ type LogConfig struct {
 
 type RuntimeConfig struct {
 	MitaPath        string `mapstructure:"MitaPath"`
+	MitaService     string `mapstructure:"MitaService"`
 	WorkingDir      string `mapstructure:"WorkingDir"`
 	LoggingLevel    string `mapstructure:"LoggingLevel"`
 	MTU             int    `mapstructure:"MTU"`
@@ -53,6 +54,7 @@ func New() *Conf {
 		},
 		RuntimeConfig: RuntimeConfig{
 			MitaPath:       "mita",
+			MitaService:    "mita",
 			WorkingDir:     "/var/lib/v2mieru",
 			LoggingLevel:   "INFO",
 			MTU:            1400,
@@ -94,6 +96,10 @@ func intPtr(v int) *int {
 func (c *RuntimeConfig) normalize() {
 	if strings.TrimSpace(c.MitaPath) == "" {
 		c.MitaPath = "mita"
+	}
+	c.MitaService = strings.TrimSpace(c.MitaService)
+	if c.MitaService == "" {
+		c.MitaService = "mita"
 	}
 	if strings.TrimSpace(c.WorkingDir) == "" {
 		c.WorkingDir = "/var/lib/v2mieru"

@@ -50,6 +50,7 @@ Copy `config.yml.example` to `/etc/v2mieru/config.yml` and set:
 - `NodeID`: v2board node ID.
 - `ApiKey`: `v2board.server_token`.
 - `Runtime.MitaPath`: path to the `mita` binary.
+- `Runtime.MitaService`: systemd service name for the `mita` daemon.
 
 By default, v2mieru uses the v2board UUID as both mieru username and password. This is why the panel subscription patch emits `mierus://<uuid>:<uuid>@...` links.
 
@@ -65,7 +66,7 @@ Multiple node IDs are supported:
 bash <(curl -fsSL https://raw.githubusercontent.com/ssw-cloud/v2mieru/main/script/install.sh) --api-host https://panel.example.com --node-id 1,2,3 --api-key your-token
 ```
 
-The installer follows the same release-first pattern as v2naive: it downloads `v2mieru_linux_<arch>.tar.gz` from GitHub Releases, and falls back to building from source when no release asset exists. It also installs the official `mita` binary from the latest mieru release unless `--skip-mita-install` is provided.
+The installer follows the same release-first pattern as v2naive: it downloads `v2mieru_linux_<arch>.tar.gz` from GitHub Releases, and falls back to building from source when no release asset exists. It also installs the official `mita` binary from the latest mieru release, writes a `mita.service` systemd unit, and starts the mita daemon unless `--skip-mita-install` is provided.
 
 ## Build
 
@@ -79,8 +80,10 @@ go build -o v2mieru .
 ./v2mieru -config config.yml
 ```
 
-`mita` must already be installed on the node machine. v2mieru calls:
+`mita` must already be installed on the node machine and the `mita` daemon must be available through systemd. v2mieru calls:
 
+- `systemctl restart <Runtime.MitaService>`
+- `mita status`
 - `mita apply config <file>`
 - `mita start`
 - `mita reload`

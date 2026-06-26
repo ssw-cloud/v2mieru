@@ -82,6 +82,11 @@ func (m *Mita) Start(ctx context.Context) error {
 	if err := os.MkdirAll(m.workDir, 0755); err != nil {
 		return fmt.Errorf("create work dir failed: %w", err)
 	}
+	if m.runtime.ManageMita {
+		if err := m.ensureDaemonLocked(ctx); err != nil {
+			return err
+		}
+	}
 	if err := m.applyConfigLocked(ctx, false); err != nil {
 		return err
 	}
@@ -395,6 +400,31 @@ func (m *Mita) saveAppliedUserNamesLocked(names []string) error {
 	return os.Rename(tmpPath, m.statePath)
 }
 
+func (m *Mita) ensureDaemonLocked(ctx context.Context) error {
+	if _, err := m.runMitaOutput(ctx, "status"); err == nil {
+		return nil
+	}
+	out, err := runSystemctl(ctx, "restart", m.runtime.MitaService)
+	if err != nil {
+		return fmt.Errorf("restart mita daemon failed: %w: %s", err, shortOutput(out))
+	}
+
+	var lastErr error
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := m.runMitaOutput(ctx, "status"); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("mita daemon is not ready: %w", lastErr)
+	}
+	return fmt.Errorf("mita daemon is not ready")
+}
+
 func (m *Mita) restartLocked(ctx context.Context) error {
 	if err := m.runMita(ctx, "stop"); err != nil {
 		log.WithError(err).Warn("stop mita before restart failed")
@@ -452,6 +482,23 @@ func (m *Mita) runMitaOutput(ctx context.Context, args ...string) ([]byte, error
 		return out, fmt.Errorf("%s %s failed: %w: %s", m.runtime.MitaPath, strings.Join(args, " "), err, shortOutput(out))
 	}
 	return out, nil
+}
+
+func runSystemctl(ctx context.Context, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	out, err := cmd.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return out, ctx.Err()
+	}
+	return out, err
 }
 
 func subtractReported(current, reported int64) int64 {

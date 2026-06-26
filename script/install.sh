@@ -26,6 +26,8 @@ GITHUB_AUTH_TOKEN="${V2MIERU_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 
 MITA_VERSION="${MITA_VERSION:-latest}"
 MITA_BIN_PATH="${MITA_BIN_PATH:-}"
+MITA_SERVICE_NAME="${MITA_SERVICE_NAME:-mita}"
+MITA_SERVICE_PATH="/etc/systemd/system/${MITA_SERVICE_NAME}.service"
 SKIP_MITA_INSTALL=0
 
 API_HOST=""
@@ -56,6 +58,7 @@ Optional flags:
   --go-version VERSION
   --mita-version TAG
   --mita-path PATH
+  --mita-service-name NAME
   --skip-mita-install
 
 Private repository:
@@ -85,7 +88,7 @@ version_ge() {
 github_curl() {
   local url="$1"
   local output="$2"
-  local args=(-fL --connect-timeout 15 --retry 3)
+  local args=(-fsSL --connect-timeout 15 --retry 3)
   if [[ -n "$GITHUB_AUTH_TOKEN" ]]; then
     args+=(-H "Authorization: Bearer ${GITHUB_AUTH_TOKEN}")
     args+=(-H "X-GitHub-Api-Version: 2022-11-28")
@@ -230,6 +233,11 @@ parse_args() {
         MITA_BIN_PATH="${2:-}"
         shift 2
         ;;
+      --mita-service-name)
+        MITA_SERVICE_NAME="${2:-}"
+        MITA_SERVICE_PATH="/etc/systemd/system/${MITA_SERVICE_NAME}.service"
+        shift 2
+        ;;
       --skip-mita-install)
         SKIP_MITA_INSTALL=1
         shift 1
@@ -315,7 +323,7 @@ download_release_binary() {
   local archive="${workdir}/${asset_name}"
 
   log "downloading release package ${asset_name}"
-  if ! github_curl "$url" "$archive"; then
+  if ! github_curl "$url" "$archive" 2>/dev/null; then
     rm -rf "$workdir"
     return 1
   fi
@@ -446,6 +454,51 @@ install_mita() {
   rm -rf "$workdir"
 }
 
+write_mita_service() {
+  need_cmd systemctl
+  local nologin="/usr/sbin/nologin"
+  if [[ ! -x "$nologin" ]]; then
+    nologin="/sbin/nologin"
+  fi
+  if ! getent group mita >/dev/null 2>&1; then
+    groupadd --system mita
+  fi
+  if ! id -u mita >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell "$nologin" --gid mita mita
+  fi
+  mkdir -p /etc/mita /var/run/mita
+  chown -R mita:mita /etc/mita /var/run/mita
+  chmod 775 /var/run/mita
+
+  cat >"$MITA_SERVICE_PATH" <<EOF
+[Unit]
+Description=Mieru proxy server
+After=network-online.target network.service networking.service NetworkManager.service systemd-networkd.service
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+[Service]
+Type=exec
+User=mita
+Group=mita
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Environment="MITA_LOG_NO_TIMESTAMP=true"
+ExecStartPre=+/usr/bin/mkdir -p /var/run/mita
+ExecStartPre=+/usr/bin/chown -R mita:mita /var/run/mita
+ExecStartPre=+/usr/bin/chmod 775 /var/run/mita
+ExecStart=${MITA_BIN_PATH} run
+Nice=-10
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now "$MITA_SERVICE_NAME"
+}
+
 write_config() {
   mkdir -p "$CONFIG_DIR" "$LOG_DIR" "$STATE_DIR"
   touch "${LOG_DIR}/v2mieru.log"
@@ -461,6 +514,7 @@ Log:
 
 Runtime:
   MitaPath: ${MITA_BIN_PATH}
+  MitaService: ${MITA_SERVICE_NAME}
   WorkingDir: ${STATE_DIR}
   LoggingLevel: INFO
   MTU: 1400
@@ -492,7 +546,8 @@ write_service() {
   cat >"$SERVICE_PATH" <<EOF
 [Unit]
 Description=v2mieru service
-After=network.target
+After=network.target ${MITA_SERVICE_NAME}.service
+Wants=${MITA_SERVICE_NAME}.service
 
 [Service]
 Type=simple
@@ -564,6 +619,7 @@ main() {
   install_packages
   install_binary
   install_mita
+  write_mita_service
   if [[ "$UPGRADE_ONLY" -eq 0 ]]; then
     write_config
   fi
@@ -579,6 +635,7 @@ main() {
   log "config: ${CONFIG_PATH}"
   log "service: ${SERVICE_NAME}"
   log "mita: ${MITA_BIN_PATH}"
+  log "mita service: ${MITA_SERVICE_NAME}"
 }
 
 main "$@"
