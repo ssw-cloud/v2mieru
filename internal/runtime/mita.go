@@ -104,6 +104,7 @@ func (m *Mita) Start(ctx context.Context) error {
 	if err := os.MkdirAll(m.workDir, 0755); err != nil {
 		return fmt.Errorf("create work dir failed: %w", err)
 	}
+	m.logMitaAccessEventSupportLocked()
 	if m.runtime.ManageMita {
 		if err := m.ensureDaemonLocked(ctx); err != nil {
 			return err
@@ -447,6 +448,10 @@ func (m *Mita) startLogWatcherLocked() {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.logCancel = cancel
 	m.logWG.Add(1)
+	log.WithFields(log.Fields{
+		"node_id": m.node.Id,
+		"service": m.runtime.MitaService,
+	}).Info("starting mita journal watcher")
 	go func() {
 		defer m.logWG.Done()
 		m.watchMitaJournal(ctx)
@@ -484,6 +489,11 @@ func (m *Mita) watchMitaJournal(ctx context.Context) {
 	wg.Wait()
 	if err := cmd.Wait(); err != nil && ctx.Err() == nil {
 		log.WithError(err).Warn("mita journal watcher stopped")
+	} else if ctx.Err() == nil {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"service": m.runtime.MitaService,
+		}).Warn("mita journal watcher exited")
 	}
 }
 
@@ -584,6 +594,63 @@ func (m *Mita) formatAccessLogLocked(event mitaTunnelEvent) string {
 		target,
 		strconv.Itoa(userID),
 	)
+}
+
+func (m *Mita) logMitaAccessEventSupportLocked() {
+	supported, err := binaryContains(m.runtime.MitaPath, []byte(mitaEventPrefix))
+	if err != nil {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"path":    m.runtime.MitaPath,
+			"err":     err,
+		}).Warn("unable to inspect mita access event support")
+		return
+	}
+	if supported {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"path":    m.runtime.MitaPath,
+		}).Info("patched mita access event support detected")
+		return
+	}
+	log.WithFields(log.Fields{
+		"node_id": m.node.Id,
+		"path":    m.runtime.MitaPath,
+	}).Warn("mita binary does not contain v2mieru access event support; per-destination access logs will be unavailable")
+}
+
+func binaryContains(path string, needle []byte) (bool, error) {
+	if len(needle) == 0 {
+		return true, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+
+	buffer := make([]byte, 128*1024)
+	overlap := make([]byte, 0, len(needle)-1)
+	for {
+		n, readErr := file.Read(buffer)
+		if n > 0 {
+			chunk := append(overlap, buffer[:n]...)
+			if bytes.Contains(chunk, needle) {
+				return true, nil
+			}
+			if len(chunk) >= len(needle)-1 {
+				overlap = append(overlap[:0], chunk[len(chunk)-len(needle)+1:]...)
+			} else {
+				overlap = append(overlap[:0], chunk...)
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return false, nil
+			}
+			return false, readErr
+		}
+	}
 }
 
 func (m *Mita) ensureDaemonLocked(ctx context.Context) error {

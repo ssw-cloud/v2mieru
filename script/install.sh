@@ -507,6 +507,16 @@ install_mita() {
   install_official_mita
 }
 
+verify_mita_access_events() {
+  [[ -n "$MITA_BIN_PATH" ]] || return
+  if grep -a -q 'V2MIERU_EVENT ' "$MITA_BIN_PATH" 2>/dev/null; then
+    log "patched mita access event support detected"
+  else
+    log "WARNING: mita at ${MITA_BIN_PATH} does not contain v2mieru access event support; access logs will be unavailable"
+    log "WARNING: run without --official-mita and without --skip-mita-install to install the patched runtime"
+  fi
+}
+
 write_mita_service() {
   need_cmd systemctl
   local nologin="/usr/sbin/nologin"
@@ -672,6 +682,7 @@ main() {
   install_packages
   install_binary
   install_mita
+  verify_mita_access_events
   write_mita_service
   if [[ "$UPGRADE_ONLY" -eq 0 ]]; then
     write_config

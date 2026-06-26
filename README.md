@@ -98,4 +98,13 @@ With the patched `mita` runtime, v2mieru also tails `journalctl -u <Runtime.Mita
 | node:4 | from 1.2.3.4 |accepted| tcp:github.com:443 | target:140.82.114.4:443 | user_id:7
 ```
 
+If no access lines appear, first confirm that the node is using the patched runtime:
+
+```sh
+grep -a 'V2MIERU_EVENT ' /usr/local/bin/mita
+journalctl -u mita -n 100 --no-pager | grep V2MIERU_EVENT
+```
+
+On startup, v2mieru also logs `patched mita access event support detected` when the configured `Runtime.MitaPath` contains access event support. If it logs a warning instead, upgrade again without `--official-mita` or `--skip-mita-install`.
+
 Set `Runtime.ManageMita: false` if another supervisor owns `mita`; v2mieru will still apply config and read metrics.
