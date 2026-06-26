@@ -104,10 +104,19 @@ func (m *Mita) Start(ctx context.Context) error {
 	if err := os.MkdirAll(m.workDir, 0755); err != nil {
 		return fmt.Errorf("create work dir failed: %w", err)
 	}
-	m.logMitaAccessEventSupportLocked()
+	fileHasAccessEvents := m.logMitaAccessEventSupportLocked()
 	if m.runtime.ManageMita {
 		if err := m.ensureDaemonLocked(ctx); err != nil {
 			return err
+		}
+		if fileHasAccessEvents {
+			if err := m.ensureRunningDaemonAccessEventsLocked(ctx); err != nil {
+				log.WithFields(log.Fields{
+					"node_id": m.node.Id,
+					"service": m.runtime.MitaService,
+					"err":     err,
+				}).Warn("unable to verify running mita access event support")
+			}
 		}
 	}
 	if err := m.applyConfigLocked(ctx, false); err != nil {
@@ -596,7 +605,7 @@ func (m *Mita) formatAccessLogLocked(event mitaTunnelEvent) string {
 	)
 }
 
-func (m *Mita) logMitaAccessEventSupportLocked() {
+func (m *Mita) logMitaAccessEventSupportLocked() bool {
 	supported, err := binaryContains(m.runtime.MitaPath, []byte(mitaEventPrefix))
 	if err != nil {
 		log.WithFields(log.Fields{
@@ -604,19 +613,103 @@ func (m *Mita) logMitaAccessEventSupportLocked() {
 			"path":    m.runtime.MitaPath,
 			"err":     err,
 		}).Warn("unable to inspect mita access event support")
-		return
+		return false
 	}
 	if supported {
 		log.WithFields(log.Fields{
 			"node_id": m.node.Id,
 			"path":    m.runtime.MitaPath,
 		}).Info("patched mita access event support detected")
-		return
+		return true
 	}
 	log.WithFields(log.Fields{
 		"node_id": m.node.Id,
 		"path":    m.runtime.MitaPath,
 	}).Warn("mita binary does not contain v2mieru access event support; per-destination access logs will be unavailable")
+	return false
+}
+
+func (m *Mita) ensureRunningDaemonAccessEventsLocked(ctx context.Context) error {
+	supported, pid, err := m.runningDaemonAccessEventSupport(ctx)
+	if err != nil {
+		return err
+	}
+	if supported {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"pid":     pid,
+			"service": m.runtime.MitaService,
+		}).Info("running mita daemon access event support detected")
+		return nil
+	}
+
+	log.WithFields(log.Fields{
+		"node_id": m.node.Id,
+		"pid":     pid,
+		"service": m.runtime.MitaService,
+	}).Warn("running mita daemon does not contain v2mieru access event support; restarting service")
+	out, err := runSystemctl(ctx, "restart", m.runtime.MitaService)
+	if err != nil {
+		return fmt.Errorf("restart mita daemon failed: %w: %s", err, shortOutput(out))
+	}
+
+	var lastErr error
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := m.runMitaOutput(ctx, "status"); err != nil {
+			lastErr = err
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		supported, pid, err = m.runningDaemonAccessEventSupport(ctx)
+		if err == nil && supported {
+			log.WithFields(log.Fields{
+				"node_id": m.node.Id,
+				"pid":     pid,
+				"service": m.runtime.MitaService,
+			}).Info("running mita daemon access event support detected after restart")
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("mita daemon access event support not ready: %w", lastErr)
+	}
+	return fmt.Errorf("mita daemon access event support not ready")
+}
+
+func (m *Mita) runningDaemonAccessEventSupport(ctx context.Context) (bool, int, error) {
+	pid, err := m.mitaMainPID(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	if pid <= 0 {
+		return false, pid, fmt.Errorf("mita service has no main pid")
+	}
+	supported, err := binaryContains(fmt.Sprintf("/proc/%d/exe", pid), []byte(mitaEventPrefix))
+	if err != nil {
+		return false, pid, err
+	}
+	return supported, pid, nil
+}
+
+func (m *Mita) mitaMainPID(ctx context.Context) (int, error) {
+	out, err := runSystemctl(ctx, "show", m.runtime.MitaService, "--property=MainPID", "--value")
+	if err != nil {
+		return 0, fmt.Errorf("get mita service main pid failed: %w: %s", err, shortOutput(out))
+	}
+	text := strings.TrimSpace(string(out))
+	if text == "" {
+		return 0, fmt.Errorf("empty mita service main pid")
+	}
+	pid, err := strconv.Atoi(text)
+	if err != nil {
+		return 0, fmt.Errorf("parse mita service main pid %q failed: %w", text, err)
+	}
+	return pid, nil
 }
 
 func binaryContains(path string, needle []byte) (bool, error) {

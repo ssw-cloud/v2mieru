@@ -560,6 +560,7 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable --now "$MITA_SERVICE_NAME"
+  systemctl restart "$MITA_SERVICE_NAME"
 }
 
 write_config() {

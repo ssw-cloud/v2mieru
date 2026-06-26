@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -66,5 +68,28 @@ func TestExtractMitaEventPayload(t *testing.T) {
 	got, ok := extractMitaEventPayload(line)
 	if !ok || got != payload {
 		t.Fatalf("extractMitaEventPayload() = %q, %v", got, ok)
+	}
+}
+
+func TestBinaryContains(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bin")
+	body := append(bytes.Repeat([]byte("x"), 128*1024-4), []byte("V2MIERU_EVENT ")...)
+	if err := os.WriteFile(path, append(body, []byte("tail")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := binaryContains(path, []byte("V2MIERU_EVENT "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("expected binaryContains() to find marker")
+	}
+
+	ok, err = binaryContains(path, []byte("missing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("expected binaryContains() to miss absent marker")
 	}
 }
