@@ -10,6 +10,8 @@ import (
 	panel "github.com/ssw-cloud/v2mieru/internal/panel"
 )
 
+var defaultMitaDNS = json.RawMessage(`{"dualStack":"PREFER_IPv4"}`)
+
 type mitaConfig struct {
 	PortBindings     []mitaPortBinding `json:"portBindings"`
 	Users            []mitaUser        `json:"users"`
@@ -78,6 +80,8 @@ func buildMitaConfig(node *panel.NodeInfo, users []panel.UserInfo, cfg conf.Runt
 	}
 	if node.MieruSettings.DNS != nil {
 		mc.DNS = *node.MieruSettings.DNS
+	} else {
+		mc.DNS = defaultMitaDNS
 	}
 	if node.MieruSettings.TrafficPattern != nil {
 		mc.TrafficPattern = *node.MieruSettings.TrafficPattern
