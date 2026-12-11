@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  MIERU_VERSION: v3.39.0
+  MIERU_VERSION: v3.40.0
 
 jobs:
   build:
