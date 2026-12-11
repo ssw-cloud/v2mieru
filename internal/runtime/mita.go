@@ -24,11 +24,13 @@ import (
 )
 
 type Mita struct {
-	node       *panel.NodeInfo
-	runtime    conf.RuntimeConfig
-	workDir    string
-	configPath string
-	statePath  string
+	node           *panel.NodeInfo
+	runtime        conf.RuntimeConfig
+	workDir        string
+	configPath     string
+	statePath      string
+	speedLimitPath string
+	speedLimits    *speedLimitCoordinator
 
 	mu              sync.Mutex
 	users           map[string]panel.UserInfo
@@ -75,16 +77,25 @@ type mitaTunnelEvent struct {
 	Duration int64  `json:"duration_ms"`
 }
 
-const mitaEventPrefix = "V2MIERU_EVENT "
+const (
+	mitaEventPrefix      = "V2MIERU_EVENT "
+	mitaSpeedLimitMarker = "V2MIERU_SPEED_LIMIT_V1"
+)
 
 func NewMita(node *panel.NodeInfo, users []panel.UserInfo, alive map[int]int, cfg conf.RuntimeConfig) *Mita {
 	workDir := filepath.Join(cfg.WorkingDir, fmt.Sprintf("node-%d", node.Id))
+	speedLimitPath := strings.TrimSpace(cfg.SpeedLimitPath)
+	if speedLimitPath == "" {
+		speedLimitPath = filepath.Join(workDir, "speed-limits.json")
+	}
 	m := &Mita{
 		node:            node,
 		runtime:         cfg,
 		workDir:         workDir,
 		configPath:      filepath.Join(workDir, "server_config.json"),
 		statePath:       filepath.Join(workDir, "applied-users.json"),
+		speedLimitPath:  speedLimitPath,
+		speedLimits:     defaultSpeedLimitCoordinator,
 		users:           make(map[string]panel.UserInfo, len(users)),
 		uuidByName:      make(map[string]string, len(users)),
 		userIDByName:    make(map[string]int, len(users)),
@@ -104,18 +115,18 @@ func (m *Mita) Start(ctx context.Context) error {
 	if err := os.MkdirAll(m.workDir, 0755); err != nil {
 		return fmt.Errorf("create work dir failed: %w", err)
 	}
-	fileHasAccessEvents := m.logMitaAccessEventSupportLocked()
+	fileCaps := m.logMitaPatchSupportLocked()
 	if m.runtime.ManageMita {
 		if err := m.ensureDaemonLocked(ctx); err != nil {
 			return err
 		}
-		if fileHasAccessEvents {
-			if err := m.ensureRunningDaemonAccessEventsLocked(ctx); err != nil {
+		if fileCaps.hasAny() {
+			if err := m.ensureRunningDaemonPatchSupportLocked(ctx, fileCaps); err != nil {
 				log.WithFields(log.Fields{
 					"node_id": m.node.Id,
 					"service": m.runtime.MitaService,
 					"err":     err,
-				}).Warn("unable to verify running mita access event support")
+				}).Warn("unable to verify running mita patch support")
 			}
 		}
 	}
@@ -147,6 +158,15 @@ func (m *Mita) Close() error {
 			m.logWG.Wait()
 		}
 	}()
+	if m.speedLimits != nil && m.speedLimitPath != "" {
+		if err := m.speedLimits.remove(m.speedLimitPath, m.node.Id); err != nil {
+			log.WithFields(log.Fields{
+				"node_id": m.node.Id,
+				"path":    m.speedLimitPath,
+				"err":     err,
+			}).Warn("clear mita speed limits failed")
+		}
+	}
 	if m.runtime.ManageMita && m.started {
 		err := m.runMita(context.Background(), "stop")
 		m.started = false
@@ -349,6 +369,7 @@ func (m *Mita) applyConfigLocked(ctx context.Context, usersOnly bool) error {
 	if err != nil {
 		return err
 	}
+	m.syncSpeedLimitsLocked(userList)
 	desiredNames := make([]string, 0, len(cfg.Users))
 	for _, user := range cfg.Users {
 		desiredNames = append(desiredNames, user.Name)
@@ -605,49 +626,121 @@ func (m *Mita) formatAccessLogLocked(event mitaTunnelEvent) string {
 	)
 }
 
-func (m *Mita) logMitaAccessEventSupportLocked() bool {
-	supported, err := binaryContains(m.runtime.MitaPath, []byte(mitaEventPrefix))
+type mitaPatchSupport struct {
+	accessEvents bool
+	speedLimit   bool
+}
+
+func (s mitaPatchSupport) hasAny() bool {
+	return s.accessEvents || s.speedLimit
+}
+
+func (s mitaPatchSupport) satisfies(required mitaPatchSupport) bool {
+	if required.accessEvents && !s.accessEvents {
+		return false
+	}
+	if required.speedLimit && !s.speedLimit {
+		return false
+	}
+	return true
+}
+
+func (m *Mita) syncSpeedLimitsLocked(userList []panel.UserInfo) {
+	if m.speedLimits == nil || m.speedLimitPath == "" {
+		return
+	}
+	limits := buildUserSpeedLimits(m.node, userList, m.runtime)
+	changed, err := m.speedLimits.update(m.speedLimitPath, m.node.Id, limits)
+	if err != nil {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"path":    m.speedLimitPath,
+			"err":     err,
+		}).Error("sync mita speed limits failed")
+		return
+	}
+	if changed {
+		log.WithFields(log.Fields{
+			"node_id":       m.node.Id,
+			"limited_users": len(limits),
+			"path":          m.speedLimitPath,
+		}).Info("synced mita speed limits")
+	}
+}
+
+func inspectMitaPatchSupport(path string) (mitaPatchSupport, error) {
+	accessEvents, err := binaryContains(path, []byte(mitaEventPrefix))
+	if err != nil {
+		return mitaPatchSupport{}, err
+	}
+	speedLimit, err := binaryContains(path, []byte(mitaSpeedLimitMarker))
+	if err != nil {
+		return mitaPatchSupport{}, err
+	}
+	return mitaPatchSupport{
+		accessEvents: accessEvents,
+		speedLimit:   speedLimit,
+	}, nil
+}
+
+func (m *Mita) logMitaPatchSupportLocked() mitaPatchSupport {
+	caps, err := inspectMitaPatchSupport(m.runtime.MitaPath)
 	if err != nil {
 		log.WithFields(log.Fields{
 			"node_id": m.node.Id,
 			"path":    m.runtime.MitaPath,
 			"err":     err,
-		}).Warn("unable to inspect mita access event support")
-		return false
+		}).Warn("unable to inspect mita patch support")
+		return mitaPatchSupport{}
 	}
-	if supported {
+	if caps.accessEvents {
 		log.WithFields(log.Fields{
 			"node_id": m.node.Id,
 			"path":    m.runtime.MitaPath,
 		}).Info("patched mita access event support detected")
-		return true
+	} else {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"path":    m.runtime.MitaPath,
+		}).Warn("mita binary does not contain v2mieru access event support; per-destination access logs will be unavailable")
 	}
-	log.WithFields(log.Fields{
-		"node_id": m.node.Id,
-		"path":    m.runtime.MitaPath,
-	}).Warn("mita binary does not contain v2mieru access event support; per-destination access logs will be unavailable")
-	return false
+	if caps.speedLimit {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"path":    m.runtime.MitaPath,
+		}).Info("patched mita speed limit support detected")
+	} else {
+		log.WithFields(log.Fields{
+			"node_id": m.node.Id,
+			"path":    m.runtime.MitaPath,
+		}).Warn("mita binary does not contain v2mieru speed limit support; panel speed limits will not be enforced")
+	}
+	return caps
 }
 
-func (m *Mita) ensureRunningDaemonAccessEventsLocked(ctx context.Context) error {
-	supported, pid, err := m.runningDaemonAccessEventSupport(ctx)
+func (m *Mita) ensureRunningDaemonPatchSupportLocked(ctx context.Context, required mitaPatchSupport) error {
+	caps, pid, err := m.runningDaemonPatchSupport(ctx)
 	if err != nil {
 		return err
 	}
-	if supported {
+	if caps.satisfies(required) {
 		log.WithFields(log.Fields{
-			"node_id": m.node.Id,
-			"pid":     pid,
-			"service": m.runtime.MitaService,
-		}).Info("running mita daemon access event support detected")
+			"node_id":       m.node.Id,
+			"pid":           pid,
+			"service":       m.runtime.MitaService,
+			"access_events": caps.accessEvents,
+			"speed_limit":   caps.speedLimit,
+		}).Info("running mita daemon patch support detected")
 		return nil
 	}
 
 	log.WithFields(log.Fields{
-		"node_id": m.node.Id,
-		"pid":     pid,
-		"service": m.runtime.MitaService,
-	}).Warn("running mita daemon does not contain v2mieru access event support; restarting service")
+		"node_id":       m.node.Id,
+		"pid":           pid,
+		"service":       m.runtime.MitaService,
+		"access_events": caps.accessEvents,
+		"speed_limit":   caps.speedLimit,
+	}).Warn("running mita daemon is missing v2mieru patch support; restarting service")
 	out, err := runSystemctl(ctx, "restart", m.runtime.MitaService)
 	if err != nil {
 		return fmt.Errorf("restart mita daemon failed: %w: %s", err, shortOutput(out))
@@ -661,13 +754,15 @@ func (m *Mita) ensureRunningDaemonAccessEventsLocked(ctx context.Context) error 
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
-		supported, pid, err = m.runningDaemonAccessEventSupport(ctx)
-		if err == nil && supported {
+		caps, pid, err = m.runningDaemonPatchSupport(ctx)
+		if err == nil && caps.satisfies(required) {
 			log.WithFields(log.Fields{
-				"node_id": m.node.Id,
-				"pid":     pid,
-				"service": m.runtime.MitaService,
-			}).Info("running mita daemon access event support detected after restart")
+				"node_id":       m.node.Id,
+				"pid":           pid,
+				"service":       m.runtime.MitaService,
+				"access_events": caps.accessEvents,
+				"speed_limit":   caps.speedLimit,
+			}).Info("running mita daemon patch support detected after restart")
 			return nil
 		}
 		if err != nil {
@@ -676,24 +771,24 @@ func (m *Mita) ensureRunningDaemonAccessEventsLocked(ctx context.Context) error 
 		time.Sleep(500 * time.Millisecond)
 	}
 	if lastErr != nil {
-		return fmt.Errorf("mita daemon access event support not ready: %w", lastErr)
+		return fmt.Errorf("mita daemon patch support not ready: %w", lastErr)
 	}
-	return fmt.Errorf("mita daemon access event support not ready")
+	return fmt.Errorf("mita daemon patch support not ready")
 }
 
-func (m *Mita) runningDaemonAccessEventSupport(ctx context.Context) (bool, int, error) {
+func (m *Mita) runningDaemonPatchSupport(ctx context.Context) (mitaPatchSupport, int, error) {
 	pid, err := m.mitaMainPID(ctx)
 	if err != nil {
-		return false, 0, err
+		return mitaPatchSupport{}, 0, err
 	}
 	if pid <= 0 {
-		return false, pid, fmt.Errorf("mita service has no main pid")
+		return mitaPatchSupport{}, pid, fmt.Errorf("mita service has no main pid")
 	}
-	supported, err := binaryContains(fmt.Sprintf("/proc/%d/exe", pid), []byte(mitaEventPrefix))
+	caps, err := inspectMitaPatchSupport(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
-		return false, pid, err
+		return mitaPatchSupport{}, pid, err
 	}
-	return supported, pid, nil
+	return caps, pid, nil
 }
 
 func (m *Mita) mitaMainPID(ctx context.Context) (int, error) {

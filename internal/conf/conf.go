@@ -11,6 +11,7 @@ import (
 const (
 	DefaultNodeRetryCount = 1
 	DefaultNodeTimeout    = 15
+	DefaultSpeedLimitPath = "/etc/mita/v2mieru-speed-limits.json"
 )
 
 type Conf struct {
@@ -28,6 +29,7 @@ type RuntimeConfig struct {
 	MitaPath        string `mapstructure:"MitaPath"`
 	MitaService     string `mapstructure:"MitaService"`
 	WorkingDir      string `mapstructure:"WorkingDir"`
+	SpeedLimitPath  string `mapstructure:"SpeedLimitPath"`
 	LoggingLevel    string `mapstructure:"LoggingLevel"`
 	MTU             int    `mapstructure:"MTU"`
 	Protocol        string `mapstructure:"Protocol"`
@@ -56,6 +58,7 @@ func New() *Conf {
 			MitaPath:       "mita",
 			MitaService:    "mita",
 			WorkingDir:     "/var/lib/v2mieru",
+			SpeedLimitPath: DefaultSpeedLimitPath,
 			LoggingLevel:   "INFO",
 			MTU:            1400,
 			Protocol:       "TCP",
@@ -103,6 +106,10 @@ func (c *RuntimeConfig) normalize() {
 	}
 	if strings.TrimSpace(c.WorkingDir) == "" {
 		c.WorkingDir = "/var/lib/v2mieru"
+	}
+	c.SpeedLimitPath = strings.TrimSpace(c.SpeedLimitPath)
+	if c.SpeedLimitPath == "" {
+		c.SpeedLimitPath = DefaultSpeedLimitPath
 	}
 	c.LoggingLevel = strings.ToUpper(strings.TrimSpace(c.LoggingLevel))
 	if c.LoggingLevel == "" {

@@ -1,0 +1,437 @@
+package socks5
+
+import (
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/enfein/mieru/v3/pkg/log"
+)
+
+const (
+	v2mieruSpeedLimitMarker         = "V2MIERU_SPEED_LIMIT_V1"
+	v2mieruDefaultSpeedLimitFile    = "/etc/mita/v2mieru-speed-limits.json"
+	v2mieruSpeedLimitReloadInterval = 2 * time.Second
+	v2mieruRateLimitChunkBytes      = 32 * 1024
+	v2mieruMinBurstBytes            = 32 * 1024
+	v2mieruMaxBurstBytes            = 2 * 1024 * 1024
+)
+
+type v2mieruSpeedLimitConfig struct {
+	DefaultMbps int            `json:"default_mbps,omitempty"`
+	Users       map[string]int `json:"users,omitempty"`
+}
+
+type v2mieruLimitSnapshot struct {
+	defaultMbps int
+	buckets     map[string]*v2mieruTokenBucket
+}
+
+type v2mieruTokenBucket struct {
+	mu          sync.Mutex
+	bytesPerSec float64
+	burst       float64
+	tokens      float64
+	last        time.Time
+}
+
+func v2mieruMbpsToRate(mbps int) (bytesPerSec float64, burst float64) {
+	if mbps <= 0 {
+		return 0, 0
+	}
+	bytesPerSec = float64(mbps) * 1000000.0 / 8.0
+	burst = bytesPerSec * 0.25
+	if burst < v2mieruMinBurstBytes {
+		burst = v2mieruMinBurstBytes
+	}
+	if burst > v2mieruMaxBurstBytes {
+		burst = v2mieruMaxBurstBytes
+	}
+	return bytesPerSec, burst
+}
+
+func newV2mieruTokenBucket(mbps int) *v2mieruTokenBucket {
+	rate, burst := v2mieruMbpsToRate(mbps)
+	return &v2mieruTokenBucket{
+		bytesPerSec: rate,
+		burst:       burst,
+		tokens:      burst,
+	}
+}
+
+func (b *v2mieruTokenBucket) refillLocked(now time.Time) {
+	if b.bytesPerSec <= 0 {
+		b.tokens = 0
+		b.last = now
+		return
+	}
+	if b.last.IsZero() {
+		b.last = now
+		b.tokens = b.burst
+		return
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * b.bytesPerSec
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+}
+
+func (b *v2mieruTokenBucket) setLimit(mbps int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := time.Now()
+	if b.bytesPerSec > 0 && !b.last.IsZero() {
+		b.refillLocked(now)
+	}
+	rate, burst := v2mieruMbpsToRate(mbps)
+	b.bytesPerSec = rate
+	b.burst = burst
+	b.last = now
+	if rate <= 0 {
+		b.tokens = 0
+		return
+	}
+	if b.tokens > burst {
+		b.tokens = burst
+	} else if b.tokens < -burst {
+		b.tokens = -burst
+	}
+}
+
+func (b *v2mieruTokenBucket) reserve(now time.Time, n int) time.Duration {
+	if n <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.bytesPerSec <= 0 {
+		return 0
+	}
+	b.refillLocked(now)
+	b.tokens -= float64(n)
+	if b.tokens >= 0 {
+		return 0
+	}
+	waitSec := (-b.tokens) / b.bytesPerSec
+	return time.Duration(waitSec * float64(time.Second))
+}
+
+func (b *v2mieruTokenBucket) refund(now time.Time, n int) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.bytesPerSec <= 0 {
+		return
+	}
+	b.refillLocked(now)
+	b.tokens += float64(n)
+	if b.tokens > b.burst {
+		b.tokens = b.burst
+	}
+}
+
+type v2mieruSpeedLimitManager struct {
+	snapshot      atomic.Pointer[v2mieruLimitSnapshot]
+	nextCheckNano atomic.Int64
+
+	mu             sync.Mutex
+	filePath       string
+	reloadInterval time.Duration
+	lastExists     bool
+	lastModTime    time.Time
+	lastSize       int64
+	defaultMbps    int
+	buckets        map[string]*v2mieruTokenBucket
+	defaultBuckets map[string]*v2mieruTokenBucket
+}
+
+func newV2mieruSpeedLimitManager(filePath string, reloadInterval time.Duration) *v2mieruSpeedLimitManager {
+	if reloadInterval <= 0 {
+		reloadInterval = v2mieruSpeedLimitReloadInterval
+	}
+	return &v2mieruSpeedLimitManager{
+		filePath:       filePath,
+		reloadInterval: reloadInterval,
+		buckets:        make(map[string]*v2mieruTokenBucket),
+		defaultBuckets: make(map[string]*v2mieruTokenBucket),
+	}
+}
+
+var defaultV2mieruSpeedLimitManager = newV2mieruSpeedLimitManager("", v2mieruSpeedLimitReloadInterval)
+
+func v2mieruSpeedLimitFilePath() string {
+	if v := strings.TrimSpace(os.Getenv("V2MIERU_SPEED_LIMIT_FILE")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("MITA_CONFIG_FILE")); v != "" {
+		return filepath.Join(filepath.Dir(v), "v2mieru-speed-limits.json")
+	}
+	if v := strings.TrimSpace(os.Getenv("MITA_CONFIG_JSON_FILE")); v != "" {
+		return filepath.Join(filepath.Dir(v), "v2mieru-speed-limits.json")
+	}
+	return v2mieruDefaultSpeedLimitFile
+}
+
+func (m *v2mieruSpeedLimitManager) resolvePathLocked() string {
+	if m.filePath != "" {
+		return m.filePath
+	}
+	return v2mieruSpeedLimitFilePath()
+}
+
+func (m *v2mieruSpeedLimitManager) maybeReload(now time.Time) {
+	nowNano := now.UnixNano()
+	if nowNano < m.nextCheckNano.Load() {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if nowNano < m.nextCheckNano.Load() {
+		return
+	}
+	defer func() {
+		m.nextCheckNano.Store(time.Now().Add(m.reloadInterval).UnixNano())
+	}()
+
+	path := m.resolvePathLocked()
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if m.lastExists {
+				m.lastExists = false
+				m.lastModTime = time.Time{}
+				m.lastSize = 0
+				m.defaultMbps = 0
+				m.buckets = make(map[string]*v2mieruTokenBucket)
+				m.defaultBuckets = make(map[string]*v2mieruTokenBucket)
+				m.snapshot.Store(nil)
+				log.Infof("%s cleared speed limits (file removed: %s)", v2mieruSpeedLimitMarker, path)
+			}
+			return
+		}
+		log.Debugf("%s stat %s failed: %v", v2mieruSpeedLimitMarker, path, err)
+		return
+	}
+
+	if m.lastExists && info.ModTime().Equal(m.lastModTime) && info.Size() == m.lastSize {
+		return
+	}
+
+	body, err := os.ReadFile(path)
+	if err != nil {
+		log.Warnf("%s read %s failed: %v", v2mieruSpeedLimitMarker, path, err)
+		return
+	}
+	var cfg v2mieruSpeedLimitConfig
+	if err := json.Unmarshal(body, &cfg); err != nil {
+		log.Warnf("%s parse %s failed: %v", v2mieruSpeedLimitMarker, path, err)
+		return
+	}
+
+	newBuckets := make(map[string]*v2mieruTokenBucket, len(cfg.Users))
+	snapBuckets := make(map[string]*v2mieruTokenBucket, len(cfg.Users))
+	for user, mbps := range cfg.Users {
+		eff := v2mieruEffectiveMbps(cfg.DefaultMbps, mbps)
+		if eff <= 0 {
+			continue
+		}
+		bucket := m.buckets[user]
+		if bucket == nil {
+			bucket = m.defaultBuckets[user]
+		}
+		if bucket == nil {
+			bucket = newV2mieruTokenBucket(eff)
+		} else {
+			bucket.setLimit(eff)
+		}
+		newBuckets[user] = bucket
+		snapBuckets[user] = bucket
+	}
+
+	if cfg.DefaultMbps <= 0 {
+		m.defaultBuckets = make(map[string]*v2mieruTokenBucket)
+	} else {
+		for user, bucket := range m.defaultBuckets {
+			if _, explicitlyListed := newBuckets[user]; explicitlyListed {
+				delete(m.defaultBuckets, user)
+				continue
+			}
+			bucket.setLimit(cfg.DefaultMbps)
+		}
+	}
+
+	m.buckets = newBuckets
+	m.defaultMbps = cfg.DefaultMbps
+	m.lastExists = true
+	m.lastModTime = info.ModTime()
+	m.lastSize = info.Size()
+
+	if len(snapBuckets) == 0 && cfg.DefaultMbps <= 0 {
+		m.snapshot.Store(nil)
+	} else {
+		m.snapshot.Store(&v2mieruLimitSnapshot{
+			defaultMbps: cfg.DefaultMbps,
+			buckets:     snapBuckets,
+		})
+	}
+	log.Infof("%s loaded %d limited users from %s", v2mieruSpeedLimitMarker, len(snapBuckets), path)
+}
+
+func (m *v2mieruSpeedLimitManager) bucketFor(user string) *v2mieruTokenBucket {
+	if user == "" {
+		return nil
+	}
+	m.maybeReload(time.Now())
+	snap := m.snapshot.Load()
+	if snap == nil {
+		return nil
+	}
+	if bucket := snap.buckets[user]; bucket != nil {
+		return bucket
+	}
+	if snap.defaultMbps <= 0 {
+		return nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if bucket := m.buckets[user]; bucket != nil {
+		return bucket
+	}
+	if m.defaultMbps <= 0 {
+		return nil
+	}
+	bucket := m.defaultBuckets[user]
+	if bucket == nil {
+		bucket = newV2mieruTokenBucket(m.defaultMbps)
+		m.defaultBuckets[user] = bucket
+	}
+	return bucket
+}
+
+func v2mieruEffectiveMbps(defaultMbps, userMbps int) int {
+	switch {
+	case defaultMbps > 0 && userMbps > 0:
+		if defaultMbps < userMbps {
+			return defaultMbps
+		}
+		return userMbps
+	case defaultMbps > 0:
+		return defaultMbps
+	case userMbps > 0:
+		return userMbps
+	default:
+		return 0
+	}
+}
+
+type v2mieruRateLimitedConn struct {
+	conn      net.Conn
+	user      string
+	manager   *v2mieruSpeedLimitManager
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func wrapV2mieruRateLimitedConn(user string, conn net.Conn) net.Conn {
+	return wrapV2mieruRateLimitedConnWithManager(user, conn, defaultV2mieruSpeedLimitManager)
+}
+
+func wrapV2mieruRateLimitedConnWithManager(user string, conn net.Conn, manager *v2mieruSpeedLimitManager) net.Conn {
+	if user == "" || conn == nil || manager == nil {
+		return conn
+	}
+	return &v2mieruRateLimitedConn{
+		conn:    conn,
+		user:    user,
+		manager: manager,
+		closed:  make(chan struct{}),
+	}
+}
+
+func (c *v2mieruRateLimitedConn) wait(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	bucket := c.manager.bucketFor(c.user)
+	if bucket == nil {
+		return nil
+	}
+	delay := bucket.reserve(time.Now(), n)
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-c.closed:
+		bucket.refund(time.Now(), n)
+		return net.ErrClosed
+	}
+}
+
+func (c *v2mieruRateLimitedConn) Read(p []byte) (int, error) {
+	if len(p) > v2mieruRateLimitChunkBytes && c.manager.bucketFor(c.user) != nil {
+		p = p[:v2mieruRateLimitChunkBytes]
+	}
+	n, err := c.conn.Read(p)
+	if n > 0 && err == nil {
+		if waitErr := c.wait(n); waitErr != nil {
+			return 0, waitErr
+		}
+	}
+	return n, err
+}
+
+func (c *v2mieruRateLimitedConn) Write(p []byte) (int, error) {
+	if len(p) == 0 || c.manager.bucketFor(c.user) == nil {
+		return c.conn.Write(p)
+	}
+	written := 0
+	for written < len(p) {
+		chunk := len(p) - written
+		if chunk > v2mieruRateLimitChunkBytes {
+			chunk = v2mieruRateLimitChunkBytes
+		}
+		if err := c.wait(chunk); err != nil {
+			return written, err
+		}
+		n, err := c.conn.Write(p[written : written+chunk])
+		written += n
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
+}
+
+func (c *v2mieruRateLimitedConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+	})
+	return c.conn.Close()
+}
+
+func (c *v2mieruRateLimitedConn) LocalAddr() net.Addr                { return c.conn.LocalAddr() }
+func (c *v2mieruRateLimitedConn) RemoteAddr() net.Addr               { return c.conn.RemoteAddr() }
+func (c *v2mieruRateLimitedConn) SetDeadline(t time.Time) error      { return c.conn.SetDeadline(t) }
+func (c *v2mieruRateLimitedConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
+func (c *v2mieruRateLimitedConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }

@@ -6,6 +6,7 @@ Runtime:
   MitaPath: /usr/bin/mita
   MitaService: mita
   WorkingDir: /var/lib/v2mieru
+  SpeedLimitPath: /etc/mita/v2mieru-speed-limits.json
   LoggingLevel: INFO
   MTU: 1400
   Protocol: TCP

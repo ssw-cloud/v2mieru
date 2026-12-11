@@ -1,0 +1,122 @@
+package socks5
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestV2mieruRateLimitedConnEnforcesPerUserSpeedLimit(t *testing.T) {
+	limitFile := filepath.Join(t.TempDir(), "v2mieru-speed-limits.json")
+	// 1 Mbps = 125,000 bytes/sec; burst = 32 KiB (32,768 bytes).
+	// Writing 128 KiB (131,072 bytes) requires ~(131072-32768)/125000 = ~0.786s.
+	if err := os.WriteFile(limitFile, []byte(`{"users":{"user-1":1}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := newV2mieruSpeedLimitManager(limitFile, 10*time.Millisecond)
+
+	c1, s1 := net.Pipe()
+	c2, s2 := net.Pipe()
+	defer s1.Close()
+	defer s2.Close()
+
+	limited1 := wrapV2mieruRateLimitedConnWithManager("user-1", c1, mgr)
+	limited2 := wrapV2mieruRateLimitedConnWithManager("user-1", c2, mgr)
+	defer limited1.Close()
+	defer limited2.Close()
+
+	// Drain both server sides concurrently.
+	go io.Copy(io.Discard, s1)
+	go io.Copy(io.Discard, s2)
+
+	payload := bytes.Repeat([]byte("a"), 64*1024)
+	start := time.Now()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+	for _, conn := range []net.Conn{limited1, limited2} {
+		go func(w net.Conn) {
+			defer wg.Done()
+			if _, err := w.Write(payload); err != nil {
+				errCh <- err
+			}
+		}(conn)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("write failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	// Shared across 2 connections: 128 KiB total with 32 KiB burst => ~786ms.
+	if elapsed < 650*time.Millisecond {
+		t.Fatalf("expected shared rate limiting (~786ms), finished too fast in %v", elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("rate limiter took too long: %v", elapsed)
+	}
+}
+
+func TestV2mieruRateLimiterDynamicReloadAndCloseWakeup(t *testing.T) {
+	limitFile := filepath.Join(t.TempDir(), "v2mieru-speed-limits.json")
+	if err := os.WriteFile(limitFile, []byte(`{"users":{"user-1":1}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := newV2mieruSpeedLimitManager(limitFile, 5*time.Millisecond)
+
+	if mgr.bucketFor("user-1") == nil {
+		t.Fatal("expected bucket for user-1")
+	}
+	if mgr.bucketFor("user-2") != nil {
+		t.Fatal("expected nil bucket for unlimited user-2")
+	}
+
+	// Ensure Close() unblocks a waiting Write promptly.
+	c, s := net.Pipe()
+	defer s.Close()
+	go io.Copy(io.Discard, s)
+
+	limited := wrapV2mieruRateLimitedConnWithManager("user-1", c, mgr)
+	// Drain initial burst first.
+	if _, err := limited.Write(make([]byte, 32*1024)); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := limited.Write(make([]byte, 64*1024))
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	closeStart := time.Now()
+	_ = limited.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after closing conn during rate-limited write")
+		}
+		if time.Since(closeStart) > 200*time.Millisecond {
+			t.Fatalf("Close() took too long to unblock write: %v", time.Since(closeStart))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for closed write to return")
+	}
+
+	// Lift limit in file (modify size + mtime) and verify reload clears bucket.
+	time.Sleep(15 * time.Millisecond)
+	if err := os.WriteFile(limitFile, []byte(`{"users":{}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(limitFile, future, future)
+	time.Sleep(15 * time.Millisecond)
+
+	if mgr.bucketFor("user-1") != nil {
+		t.Fatal("expected nil bucket after removing user-1 limit")
+	}
+}

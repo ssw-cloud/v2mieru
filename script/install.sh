@@ -515,6 +515,12 @@ verify_mita_access_events() {
     log "WARNING: mita at ${MITA_BIN_PATH} does not contain v2mieru access event support; access logs will be unavailable"
     log "WARNING: run without --official-mita and without --skip-mita-install to install the patched runtime"
   fi
+  if grep -a -q 'V2MIERU_SPEED_LIMIT_V1' "$MITA_BIN_PATH" 2>/dev/null; then
+    log "patched mita speed limit support detected"
+  else
+    log "WARNING: mita at ${MITA_BIN_PATH} does not contain v2mieru speed limit support; panel speed limits will not be enforced"
+    log "WARNING: run without --official-mita and without --skip-mita-install to install the patched runtime"
+  fi
 }
 
 write_mita_service() {
@@ -580,6 +586,7 @@ Runtime:
   MitaPath: ${MITA_BIN_PATH}
   MitaService: ${MITA_SERVICE_NAME}
   WorkingDir: ${STATE_DIR}
+  SpeedLimitPath: /etc/mita/v2mieru-speed-limits.json
   LoggingLevel: INFO
   MTU: 1400
   Protocol: TCP

@@ -37,6 +37,7 @@ type NodeInfo struct {
 	ListenIP      string          `json:"listen_ip"`
 	Port          any             `json:"port"`
 	ServerPort    int             `json:"server_port"`
+	SpeedLimit    int             `json:"speed_limit"`
 	BaseConfig    BaseConfig      `json:"base_config"`
 	MieruSettings MieruSettings   `json:"mieru_settings"`
 	Extra         json.RawMessage `json:"-"`
@@ -49,6 +50,7 @@ type BaseConfig struct {
 	PullInterval           any `json:"pull_interval"`
 	DeviceOnlineMinTraffic int `json:"device_online_min_traffic"`
 	NodeReportMinTraffic   int `json:"node_report_min_traffic"`
+	SpeedLimit             int `json:"speed_limit"`
 }
 
 type MieruSettings struct {

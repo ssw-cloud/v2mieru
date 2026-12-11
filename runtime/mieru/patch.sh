@@ -12,6 +12,8 @@ if [[ ! -f "${MIERU_SRC}/pkg/socks5/handler.go" ]]; then
 fi
 
 cp "$(dirname "$0")/v2mieru_event.gotmpl" "${MIERU_SRC}/pkg/socks5/v2mieru_event.go"
+cp "$(dirname "$0")/v2mieru_ratelimit.gotmpl" "${MIERU_SRC}/pkg/socks5/v2mieru_ratelimit.go"
+cp "$(dirname "$0")/v2mieru_ratelimit_test.gotmpl" "${MIERU_SRC}/pkg/socks5/v2mieru_ratelimit_test.go"
 
 python3 - "$MIERU_SRC" <<'PY'
 from pathlib import Path
@@ -50,6 +52,7 @@ new = '''\tif userName == "" {
 \t\t}
 \t}
 \tctx = withV2mieruTunnelEvent(ctx, newV2mieruTunnelEvent(userName, proxyConn, request.DstAddr))
+\tproxyConn = wrapV2mieruRateLimitedConn(userName, proxyConn)
 '''
 if old not in text:
     raise SystemExit("socks5.go user context anchor not found")

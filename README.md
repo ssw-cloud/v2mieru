@@ -9,6 +9,7 @@
 - Writes and applies `mita` server configuration.
 - Starts, stops, reloads, or restarts `mita` when needed.
 - Logs patched `mita` tunnel open events with source IP, user ID, requested host, and resolved target.
+- Enforces v2board user/node `speed_limit` (Mbps) via the patched `mita` per-user token bucket rate limiter with live reload.
 - Reports user traffic by diffing cumulative `mita get metrics` counters.
 - Reports online users based on recent traffic activity.
 - Falls back to a local panel snapshot when the panel is temporarily unavailable.
@@ -52,6 +53,7 @@ Copy `config.yml.example` to `/etc/v2mieru/config.yml` and set:
 - `ApiKey`: `v2board.server_token`.
 - `Runtime.MitaPath`: path to the `mita` binary.
 - `Runtime.MitaService`: systemd service name for the `mita` daemon.
+- `Runtime.SpeedLimitPath`: path where synced per-user Mbps limits are written for the patched `mita` runtime (default: `/etc/mita/v2mieru-speed-limits.json`).
 
 By default, v2mieru uses the v2board UUID as both mieru username and password. This is why the panel subscription patch emits `mierus://<uuid>:<uuid>@...` links.
 
